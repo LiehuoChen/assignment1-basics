@@ -4,8 +4,11 @@ from collections import Counter
 from collections.abc import Iterable, Iterator
 import json
 import os
-import re
+import regex as re
 
+GPT2_PAT = re.compile(
+    r"""'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"""
+  )
 
 def _split_by_special_tokens(text: str, special_tokens: list[str]) -> list[str]:
   """按 special_tokens 切分文本，保留特殊 token 作为独立片段。"""
@@ -95,17 +98,30 @@ def train_bpe(
   chunks = _split_by_special_tokens(text, special_tokens)
   word_counts: Counter[tuple[int, ...]] = Counter()
 
+#   for chunk in chunks:
+#     chunk_bytes = chunk.encode("utf-8")
+#     if chunk_bytes in special_byte_set:
+#       # 特殊 token 保持整体，不拆成字节参与普通 pair 统计
+#       continue
+#     if chunk_bytes:
+#       # 简单按空白字符做预分词切块，减少跨词无意义合并；若想更贴近 GPT-2 也可换正则预分词
+#       for token_piece in re.findall(r"\S+\s*|\s+", chunk):
+#         piece_bytes = token_piece.encode("utf-8")
+#         if piece_bytes:
+#           word_counts[tuple(piece_bytes)] += 1
+  
   for chunk in chunks:
     chunk_bytes = chunk.encode("utf-8")
+
     if chunk_bytes in special_byte_set:
       # 特殊 token 保持整体，不拆成字节参与普通 pair 统计
       continue
-    if chunk_bytes:
-      # 简单按空白字符做预分词切块，减少跨词无意义合并；若想更贴近 GPT-2 也可换正则预分词
-      for token_piece in re.findall(r"\S+\s*|\s+", chunk):
-        piece_bytes = token_piece.encode("utf-8")
-        if piece_bytes:
-          word_counts[tuple(piece_bytes)] += 1
+    # to pass test, we need to use GPT2_PAT to pre-tokenize the chunk
+    for match in GPT2_PAT.finditer(chunk):
+      piece_bytes = match.group(0).encode("utf-8")
+      if piece_bytes:
+        word_counts[tuple(piece_bytes)] += 1
+
 
   merges: list[tuple[bytes, bytes]] = []
 
@@ -137,7 +153,6 @@ def train_bpe(
 
 
 class BPETokenizer:
-
   def __init__(
       self,
       vocab: dict[int, bytes],
@@ -216,12 +231,30 @@ class BPETokenizer:
 
     for part in parts:
       part_bytes = part.encode("utf-8")
+
       if part_bytes in self._special_bytes_to_id:
         ids.append(self._special_bytes_to_id[part_bytes])
       else:
-        ids.extend(self._encode_normal_bytes(part_bytes))
+        # GPT-2 pre-tokenization before BPE merging.
+        for match in GPT2_PAT.finditer(part):
+          piece_bytes = match.group(0).encode("utf-8")
+          ids.extend(self._encode_normal_bytes(piece_bytes))
 
     return ids
+    # if not text:
+    #   return []
+
+    # ids: list[int] = []
+    # parts = _split_by_special_tokens(text, self.special_tokens)
+
+    # for part in parts:
+    #   part_bytes = part.encode("utf-8")
+    #   if part_bytes in self._special_bytes_to_id:
+    #     ids.append(self._special_bytes_to_id[part_bytes])
+    #   else:
+    #     ids.extend(self._encode_normal_bytes(part_bytes))
+
+    # return ids
 
   def encode_iterable(self, texts: Iterable[str]) -> Iterator[int]:
     for text in texts:
