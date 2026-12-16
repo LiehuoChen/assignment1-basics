@@ -14,7 +14,8 @@ from cs336_basics.embedding import Embedding
 from cs336_basics.linear import Linear
 from cs336_basics.mha import MultiHeadSelfAttention
 from cs336_basics.normalization import RMSNorm
-from cs336_basics.swiglu import SwiGLU
+from cs336_basics.swiglu import SwiGLU, silu
+from cs336_basics.transformer_block import TransformerBlock
 
 
 def run_linear(
@@ -322,7 +323,19 @@ def run_transformer_block(
         Float[Tensor, "batch sequence_length d_model"] Tensor with the output of
         running the Transformer block on the input features while using RoPE.
     """
-    raise NotImplementedError
+    block = TransformerBlock(
+        d_model=d_model,
+        num_heads=num_heads,
+        d_ff=d_ff,
+        max_seq_len=max_seq_len,
+        theta=theta,
+        device=weights["ln1.weight"].device,
+        dtype=weights["ln1.weight"].dtype,
+    )
+    block_weights = weights.copy()
+    block_weights["attn.o_proj.weight"] = block_weights.pop("attn.output_proj.weight")
+    block.load_state_dict(block_weights)
+    return block(in_features)
 
 
 def run_transformer_lm(
@@ -443,7 +456,7 @@ def run_silu(in_features: Float[Tensor, " ..."]) -> Float[Tensor, " ..."]:
         Float[Tensor,"..."]: of with the same shape as `in_features` with the output of applying
         SiLU to each element.
     """
-    raise NotImplementedError
+    return silu(in_features)
 
 
 def run_get_batch(
