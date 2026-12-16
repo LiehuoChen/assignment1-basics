@@ -12,6 +12,7 @@ from cs336_basics.attention import scaled_dot_product_attention
 from cs336_basics.bpe_imp import BPETokenizer, train_bpe
 from cs336_basics.embedding import Embedding
 from cs336_basics.linear import Linear
+from cs336_basics.mha import MultiHeadSelfAttention
 from cs336_basics.normalization import RMSNorm
 from cs336_basics.swiglu import SwiGLU
 
@@ -138,7 +139,6 @@ def run_multihead_self_attention(
     Args:
         d_model (int): Dimensionality of the feedforward input and output.
         num_heads (int): Number of heads to use in multi-headed attention.
-        max_seq_len (int): Maximum sequence length to pre-cache if your implementation does that.
         q_proj_weight (Float[Tensor, "d_model d_model"]): Weights for the Q projection
         k_proj_weight (Float[Tensor, "d_model d_model"]): Weights for the K projection
         v_proj_weight (Float[Tensor, "d_model d_model"]): Weights for the V projection
@@ -149,7 +149,18 @@ def run_multihead_self_attention(
         Float[Tensor, " ... sequence_length d_model"]: Tensor with the output of running your optimized, batched multi-headed attention
         implementation with the given QKV projection weights and input features.
     """
-    raise NotImplementedError
+    layer = MultiHeadSelfAttention(
+        d_model, num_heads, device=q_proj_weight.device, dtype=q_proj_weight.dtype, use_rope=False
+    )
+    layer.load_state_dict(
+        {
+            "q_proj.weight": q_proj_weight,
+            "k_proj.weight": k_proj_weight,
+            "v_proj.weight": v_proj_weight,
+            "o_proj.weight": o_proj_weight,
+        }
+    )
+    return layer(in_features)
 
 
 def run_multihead_self_attention_with_rope(
@@ -189,7 +200,24 @@ def run_multihead_self_attention_with_rope(
         Float[Tensor, " ... sequence_length d_model"]: Tensor with the output of running your optimized, batched multi-headed attention
         implementation with the given QKV projection weights and input features.
     """
-    raise NotImplementedError
+    layer = MultiHeadSelfAttention(
+        d_model,
+        num_heads,
+        max_seq_len=max_seq_len,
+        theta=theta,
+        device=q_proj_weight.device,
+        dtype=q_proj_weight.dtype,
+        use_rope=True,
+    )
+    layer.load_state_dict(
+        {
+            "q_proj.weight": q_proj_weight,
+            "k_proj.weight": k_proj_weight,
+            "v_proj.weight": v_proj_weight,
+            "o_proj.weight": o_proj_weight,
+        }
+    )
+    return layer(in_features, token_positions=token_positions)
 
 
 def run_rope(
