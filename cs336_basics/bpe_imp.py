@@ -5,6 +5,97 @@ from collections.abc import Iterable, Iterator
 import json
 import os
 import regex as re
+import heapq
+import multiprocessing as mp
+from collections import defaultdict
+from cs336_basics.pretokenization_example import (
+    find_chunk_boundaries,
+)
+
+
+def _count_chunk(args):
+    path, start, end, special_tokens = args
+
+    with open(path, "rb") as f:
+        f.seek(start)
+        text = f.read(end - start).decode("utf-8")
+
+    if len(special_tokens) == 1:
+        parts = text.split(special_tokens[0])
+    else:
+        parts = _split_by_special_tokens(
+            text, special_tokens
+        )
+
+    specials = set(special_tokens)
+    counts = Counter()
+
+    for part in parts:
+        if part not in specials:
+            counts.update(
+                match.group(0)
+                for match in GPT2_PAT.finditer(part)
+            )
+
+    return counts
+
+
+def _parallel_pretokenize(
+    input_path,
+    special_tokens,
+    num_workers=4,
+):
+    file_size = os.path.getsize(input_path)
+
+    # Small files or multiple special tokens
+    if (
+        file_size < 16 * 1024 * 1024
+        or len(special_tokens) != 1
+    ):
+        counts = _count_chunk(
+            (input_path, 0, file_size, special_tokens)
+        )
+    else:
+        with open(input_path, "rb") as f:
+            boundaries = find_chunk_boundaries(
+                f,
+                num_workers,
+                special_tokens[0].encode("utf-8"),
+            )
+
+        jobs = [
+            (input_path, start, end, special_tokens)
+            for start, end in zip(
+                boundaries[:-1], boundaries[1:]
+            )
+        ]
+
+        counts = Counter()
+
+        with mp.Pool(num_workers) as pool:
+            for result in pool.imap_unordered(
+                _count_chunk, jobs
+            ):
+                counts.update(result)
+
+    return Counter({
+        tuple(word.encode("utf-8")): freq
+        for word, freq in counts.items()
+    })
+
+
+class _HeapEntry:
+    def __init__(self, pair, count, vocab):
+        self.pair = pair
+        self.count = count
+        self.key = (
+            count,
+            vocab[pair[0]],
+            vocab[pair[1]],
+        )
+
+    def __lt__(self, other):
+        return self.key > other.key
 
 GPT2_PAT = re.compile(
     r"""'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"""
@@ -65,91 +156,144 @@ def _merge_pair_in_word_counts(
 
   return updated
 
-
 def train_bpe(
-    input_path: str | os.PathLike,
-    vocab_size: int,
-    special_tokens: list[str] | None = None,
-) -> tuple[dict[int, bytes], list[tuple[bytes, bytes]]]:
-  """从语料文件训练字节级 BPE，返回 (vocab, merges)。"""
-  special_tokens = special_tokens or []
+    input_path,
+    vocab_size,
+    special_tokens=None,
+):
+    special_tokens = special_tokens or []
 
-  # 1. 初始化基础词表（0..255 单字节）
-  vocab: dict[int, bytes] = {i: bytes([i]) for i in range(256)}
-  existing_bytes = set(vocab.values())
-  next_id = 256
+    vocab = {i: bytes([i]) for i in range(256)}
 
-  # 2. 加入特殊 token（不参与后续字节级合并）
-  special_byte_set: set[bytes] = set()
-  for tok in special_tokens:
-    tok_bytes = tok.encode("utf-8")
-    special_byte_set.add(tok_bytes)
-    if tok_bytes not in existing_bytes:
-      if len(vocab) >= vocab_size:
-        break
-      vocab[next_id] = tok_bytes
-      existing_bytes.add(tok_bytes)
-      next_id += 1
+    for token in special_tokens:
+        token_bytes = token.encode("utf-8")
+        if token_bytes not in vocab.values():
+            vocab[len(vocab)] = token_bytes
 
-  # 3. 读取语料并按 special tokens 切分后统计词频
-  with open(input_path, "r", encoding="utf-8") as f:
-    text = f.read()
+    print("Starting pre-tokenization...", flush=True)
 
-  chunks = _split_by_special_tokens(text, special_tokens)
-  word_counts: Counter[tuple[int, ...]] = Counter()
-
-#   for chunk in chunks:
-#     chunk_bytes = chunk.encode("utf-8")
-#     if chunk_bytes in special_byte_set:
-#       # 特殊 token 保持整体，不拆成字节参与普通 pair 统计
-#       continue
-#     if chunk_bytes:
-#       # 简单按空白字符做预分词切块，减少跨词无意义合并；若想更贴近 GPT-2 也可换正则预分词
-#       for token_piece in re.findall(r"\S+\s*|\s+", chunk):
-#         piece_bytes = token_piece.encode("utf-8")
-#         if piece_bytes:
-#           word_counts[tuple(piece_bytes)] += 1
-  
-  for chunk in chunks:
-    chunk_bytes = chunk.encode("utf-8")
-
-    if chunk_bytes in special_byte_set:
-      # 特殊 token 保持整体，不拆成字节参与普通 pair 统计
-      continue
-    # to pass test, we need to use GPT2_PAT to pre-tokenize the chunk
-    for match in GPT2_PAT.finditer(chunk):
-      piece_bytes = match.group(0).encode("utf-8")
-      if piece_bytes:
-        word_counts[tuple(piece_bytes)] += 1
-
-
-  merges: list[tuple[bytes, bytes]] = []
-
-  # 4. 迭代合并直到词表达到 vocab_size
-  while len(vocab) < vocab_size:
-    pair_counts = _word_pair_counts(word_counts)
-    if not pair_counts:
-      break
-
-    # 选最高频 pair；频次相同则按字节序列字典序打破平局（保证确定性）
-    best_pair, _ = max(
-        pair_counts.items(),
-        key=lambda item: (item[1], vocab[item[0][0]], vocab[item[0][1]]),
+    word_counts = _parallel_pretokenize(
+        input_path,
+        special_tokens,
+        num_workers=4,
     )
 
-    bytes_a = vocab[best_pair[0]]
-    bytes_b = vocab[best_pair[1]]
-    new_id = next_id
-    while new_id in vocab:
-      new_id += 1
-    next_id = new_id + 1
+    print(
+        f"Unique pre-tokens: {len(word_counts)}",
+        flush=True,
+    )
 
-    merges.append((bytes_a, bytes_b))
-    vocab[new_id] = bytes_a + bytes_b
+    words = list(word_counts.keys())
+    frequencies = list(word_counts.values())
 
-    word_counts = _merge_pair_in_word_counts(word_counts, best_pair, new_id)
+    pair_counts = Counter()
+    pair_to_words = defaultdict(set)
 
-  return vocab, merges
+    # Build initial pair index
+    for word_id, word in enumerate(words):
+        for pair in zip(word, word[1:]):
+            pair_counts[pair] += frequencies[word_id]
+            pair_to_words[pair].add(word_id)
+
+    heap = [
+        _HeapEntry(pair, count, vocab)
+        for pair, count in pair_counts.items()
+    ]
+
+    heapq.heapify(heap)
+
+    merges = []
+
+    while len(vocab) < vocab_size and heap:
+
+        entry = heapq.heappop(heap)
+        best_pair = entry.pair
+
+        # Ignore stale heap entries
+        if (
+            pair_counts[best_pair] != entry.count
+            or entry.count <= 0
+        ):
+            continue
+
+        a, b = best_pair
+        new_id = len(vocab)
+
+        merges.append((vocab[a], vocab[b]))
+        vocab[new_id] = vocab[a] + vocab[b]
+
+        affected_words = list(pair_to_words[best_pair])
+        touched_pairs = set()
+
+        for word_id in affected_words:
+
+            old_word = words[word_id]
+            freq = frequencies[word_id]
+
+            old_pairs = Counter(
+                zip(old_word, old_word[1:])
+            )
+
+            # Merge selected pair
+            new_word = []
+            i = 0
+
+            while i < len(old_word):
+                if (
+                    i + 1 < len(old_word)
+                    and old_word[i] == a
+                    and old_word[i + 1] == b
+                ):
+                    new_word.append(new_id)
+                    i += 2
+                else:
+                    new_word.append(old_word[i])
+                    i += 1
+
+            new_word = tuple(new_word)
+            words[word_id] = new_word
+
+            new_pairs = Counter(
+                zip(new_word, new_word[1:])
+            )
+
+            # Incrementally update pair counts
+            for pair in old_pairs.keys() | new_pairs.keys():
+
+                delta = (
+                    new_pairs[pair] - old_pairs[pair]
+                ) * freq
+
+                if delta != 0:
+                    pair_counts[pair] += delta
+                    touched_pairs.add(pair)
+
+                if pair in new_pairs:
+                    pair_to_words[pair].add(word_id)
+                else:
+                    pair_to_words[pair].discard(word_id)
+
+        # Update priority queue
+        for pair in touched_pairs:
+            if pair_counts[pair] > 0:
+                heapq.heappush(
+                    heap,
+                    _HeapEntry(
+                        pair,
+                        pair_counts[pair],
+                        vocab,
+                    ),
+                )
+            else:
+                del pair_counts[pair]
+
+        if len(merges) % 500 == 0:
+            print(
+                f"Vocabulary: {len(vocab)}/{vocab_size}",
+                flush=True,
+            )
+
+    return vocab, merges
 
 
 class BPETokenizer:
